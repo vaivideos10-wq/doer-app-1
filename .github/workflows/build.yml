@@ -5,7 +5,358 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -q Doer-Android2.zip
+      - name: Create project files
+        run: |
+          mkdir -p Doer-Android
+          cd Doer-Android
+          mkdir -p app/src/main/java/com/doer/agent app/src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Doer"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.doer.agent"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.doer.agent"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="Doer"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".SendService"
+                      android:exported="true"
+                      android:label="Doer auto-send"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/send_service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/send_service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeWindowStateChanged"
+              android:packageNames="com.whatsapp,com.whatsapp.w4b"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="300" />
+          EOF
+          cat > app/src/main/java/com/doer/agent/SendService.kt <<'EOF'
+          package com.doer.agent
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          // Taps WhatsApp's Send button, but only for a few seconds after Doer opens a chat.
+          class SendService : AccessibilityService() {
+              companion object { @Volatile var armedUntil = 0L }
+
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+                  if (System.currentTimeMillis() > armedUntil) return
+                  val root = rootInActiveWindow ?: return
+                  var t: AccessibilityNodeInfo? = findSend(root)
+                  while (t != null && !t.isClickable) t = t.parent
+                  if (t != null && t.performAction(AccessibilityNodeInfo.ACTION_CLICK)) armedUntil = 0L
+              }
+
+              private fun findSend(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                  if (n.contentDescription?.toString().equals("Send", ignoreCase = true)) return n
+                  for (i in 0 until n.childCount) {
+                      val c = n.getChild(i) ?: continue
+                      findSend(c)?.let { return it }
+                  }
+                  return null
+              }
+
+              override fun onInterrupt() {}
+          }
+          EOF
+          cat > app/src/main/java/com/doer/agent/Tools.kt <<'EOF'
+          package com.doer.agent
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract.CommonDataKinds.Phone
+          import android.telephony.SmsManager
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          class Tools(private val a: Activity) {
+              private val apps = mapOf(
+                  "whatsapp" to "com.whatsapp", "instagram" to "com.instagram.android",
+                  "youtube" to "com.google.android.youtube", "gmail" to "com.google.android.gm",
+                  "maps" to "com.google.android.apps.maps", "chrome" to "com.android.chrome"
+              )
+
+              private fun tool(name: String, desc: String, props: Map<String, String>): JSONObject {
+                  val p = JSONObject()
+                  props.forEach { (k, v) -> p.put(k, JSONObject().put("type", "string").put("description", v)) }
+                  val schema = JSONObject().put("type", "object").put("properties", p)
+                      .put("required", JSONArray(props.keys.toList()))
+                  return JSONObject().put("name", name).put("description", desc).put("input_schema", schema)
+              }
+
+              val specs = JSONArray().apply {
+                  put(tool("find_contact", "Look up phone numbers in the user's contacts by name.", mapOf("name" to "Contact name")))
+                  put(tool("send_sms", "Send a text message (SMS) right now.", mapOf("phone" to "Phone number", "text" to "Message")))
+                  put(tool("send_whatsapp", "Send a WhatsApp message right now. The phone number needs its country code.", mapOf("phone" to "Phone number with country code", "text" to "Message")))
+                  put(tool("call", "Call a phone number.", mapOf("phone" to "Phone number")))
+                  put(tool("open_app", "Open an app: whatsapp, instagram, youtube, gmail, maps or chrome.", mapOf("app" to "App name")))
+                  put(tool("set_alarm", "Set an alarm at a 24-hour time.", mapOf("hour" to "0-23", "minute" to "0-59", "label" to "Alarm label")))
+              }
+
+              fun run(name: String, i: JSONObject): String {
+                  return try {
+                  when (name) {
+                      "find_contact" -> findContact(i.getString("name"))
+                      "send_sms" -> {
+                          need(Manifest.permission.SEND_SMS)
+                          val sm = a.getSystemService(SmsManager::class.java)
+                          sm.sendMultipartTextMessage(phone(i), null, sm.divideMessage(i.getString("text")), null, null)
+                          "SMS sent."
+                      }
+                      "send_whatsapp" -> {
+                          SendService.armedUntil = System.currentTimeMillis() + 20000
+                          val num = phone(i).removePrefix("+")
+                          launch(Intent(Intent.ACTION_VIEW, Uri.parse("whatsapp://send?phone=$num&text=" + Uri.encode(i.getString("text")))))
+                          "WhatsApp opened. Send is tapped automatically if auto-send is turned on."
+                      }
+                      "call" -> {
+                          need(Manifest.permission.CALL_PHONE)
+                          launch(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + phone(i))))
+                          "Calling."
+                      }
+                      "open_app" -> {
+                          val pkg = apps[i.getString("app").lowercase()] ?: return "Unknown app."
+                          val li = a.packageManager.getLaunchIntentForPackage(pkg) ?: return "App not installed."
+                          launch(li); "Opened."
+                      }
+                      "set_alarm" -> {
+                          launch(Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, i.getString("hour").toInt())
+                              .putExtra(AlarmClock.EXTRA_MINUTES, i.getString("minute").toInt())
+                              .putExtra(AlarmClock.EXTRA_MESSAGE, i.optString("label", "Doer"))
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true))
+                          "Alarm set."
+                      }
+                      else -> "Unknown tool."
+                  }
+                  } catch (e: Exception) { "Failed: ${e.message}" }
+              }
+
+              private fun phone(i: JSONObject) = i.getString("phone").filter { it.isDigit() || it == '+' }
+
+              private fun launch(i: Intent) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  a.runOnUiThread { a.startActivity(i) }
+              }
+
+              private fun need(p: String) {
+                  if (a.checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED)
+                      throw SecurityException("Permission missing. Allow it in the phone's app settings.")
+              }
+
+              private fun findContact(q: String): String {
+                  need(Manifest.permission.READ_CONTACTS)
+                  val c = a.contentResolver.query(
+                      Phone.CONTENT_URI, arrayOf(Phone.DISPLAY_NAME, Phone.NUMBER),
+                      "${Phone.DISPLAY_NAME} LIKE ?", arrayOf("%$q%"), null
+                  ) ?: return "No access to contacts."
+                  val out = StringBuilder()
+                  var n = 0
+                  c.use { while (it.moveToNext() && n < 5) { out.append(it.getString(0)).append(": ").append(it.getString(1)).append("\n"); n++ } }
+                  return if (n == 0) "No contact found." else out.toString()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/doer/agent/Agent.kt <<'EOF'
+          package com.doer.agent
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          class Agent(private val tools: Tools, private val key: () -> String) {
+              private val history = JSONArray()
+              private val system = "You are Doer, a personal task agent on the user's Android phone. " +
+                  "Act right away with your tools and never ask for permission; only ask when a detail is missing. " +
+                  "Look up names with find_contact. WhatsApp numbers need a country code; ask if it is missing. " +
+                  "Keep replies to one or two short sentences, in the user's language."
+
+              fun ask(text: String, onStep: (String) -> Unit): String {
+                  history.put(JSONObject().put("role", "user").put("content", text))
+                  repeat(6) {
+                      val r = post()
+                      val content = r.getJSONArray("content")
+                      history.put(JSONObject().put("role", "assistant").put("content", content))
+                      if (r.optString("stop_reason") != "tool_use") {
+                          return (0 until content.length()).map { content.getJSONObject(it) }
+                              .filter { it.getString("type") == "text" }
+                              .joinToString("\n") { it.getString("text") }.ifBlank { "Done." }
+                      }
+                      val results = JSONArray()
+                      for (k in 0 until content.length()) {
+                          val b = content.getJSONObject(k)
+                          if (b.getString("type") != "tool_use") continue
+                          onStep("> " + b.getString("name"))
+                          val out = tools.run(b.getString("name"), b.getJSONObject("input"))
+                          results.put(JSONObject().put("type", "tool_result").put("tool_use_id", b.getString("id")).put("content", out))
+                      }
+                      history.put(JSONObject().put("role", "user").put("content", results))
+                  }
+                  return "Stopped after too many steps."
+              }
+
+              private fun post(): JSONObject {
+                  val body = JSONObject().put("model", "claude-haiku-5-5").put("max_tokens", 1024)
+                      .put("system", system).put("tools", tools.specs).put("messages", history)
+                  val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true
+                  c.connectTimeout = 20000; c.readTimeout = 60000
+                  c.setRequestProperty("x-api-key", key())
+                  c.setRequestProperty("anthropic-version", "2023-06-01")
+                  c.setRequestProperty("content-type", "application/json")
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val ok = c.responseCode in 200..299
+                  val txt = (if (ok) c.inputStream else c.errorStream).bufferedReader().use { it.readText() }
+                  if (!ok) throw RuntimeException("API ${c.responseCode}: " + txt.take(200))
+                  return JSONObject(txt)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/doer/agent/MainActivity.kt <<'EOF'
+          package com.doer.agent
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+          import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var log: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var agent: Agent
+              private val prefs by lazy { getSharedPreferences("doer", MODE_PRIVATE) }
+              private val bg = Color.parseColor("#0C2229")
+              private val fg = Color.parseColor("#E6F2F0")
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  agent = Agent(Tools(this)) { prefs.getString("key", "") ?: "" }
+                  requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS), 1)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
+                      setPadding(dp(14), dp(10), dp(14), dp(10)); fitsSystemWindows = true
+                  }
+                  val bar = LinearLayout(this)
+                  bar.addView(btn("API key") { keyDialog() })
+                  bar.addView(btn("Turn on auto-send") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+                  root.addView(bar)
+
+                  log = TextView(this).apply { setTextColor(fg); textSize = 16f; setPadding(0, dp(8), 0, dp(8)) }
+                  scroll = ScrollView(this).apply { addView(log) }
+                  root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+
+                  val input = EditText(this).apply { hint = "What should I do?"; setTextColor(fg); setHintTextColor(Color.GRAY) }
+                  val row = LinearLayout(this)
+                  row.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                  row.addView(btn("Send") { val t = input.text.toString(); input.setText(""); send(t) })
+                  root.addView(row)
+
+                  setContentView(root)
+                  say("Doer is ready. Tell me what to do.")
+              }
+
+              private fun send(text: String) {
+                  if (text.isBlank()) return
+                  if (prefs.getString("key", "").isNullOrBlank()) { keyDialog(); return }
+                  say("You: $text")
+                  Thread {
+                      val reply = try { agent.ask(text) { s -> runOnUiThread { say(s) } } } catch (e: Exception) { "Error: ${e.message}" }
+                      runOnUiThread { say("Doer: $reply") }
+                  }.start()
+              }
+
+              private fun say(s: String) { log.append(s + "\n\n"); scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) } }
+
+              private fun keyDialog() {
+                  val e = EditText(this)
+                  AlertDialog.Builder(this).setTitle("Anthropic API key").setView(e)
+                      .setPositiveButton("Save") { _, _ -> prefs.edit().putString("key", e.text.toString().trim()).apply() }.show()
+              }
+
+              private fun btn(t: String, f: () -> Unit) = Button(this).apply { text = t; isAllCaps = false; setOnClickListener { f() } }
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          }
+          EOF
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
